@@ -57,7 +57,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".hudtest"
-            versionNameSuffix = "-a800-perf1"
+            versionNameSuffix = "-a800-usbmode3"
         }
         release {
             optimization {

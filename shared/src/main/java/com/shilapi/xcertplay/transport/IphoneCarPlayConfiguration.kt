@@ -37,13 +37,8 @@ object IphoneCarPlayConfiguration {
     private const val PREFERRED_USBMUX_IN = 0x85
 
     fun find(device: UsbDevice, connection: UsbDeviceConnection? = null): CarPlayUsbConfiguration? {
-        val configurations = if (realSdkInt() >= Build.VERSION_CODES.LOLLIPOP) {
-            platformConfigurations(device)
-        } else if (connection != null) {
-            KitKatUsbDescriptors.read(connection)
-        } else {
-            listOf(CarPlayUsbConfiguration(1, (0 until device.interfaceCount).map(device::getInterface)))
-        }
+        val configurations = configurations(device, connection)
+        // Mode 4 (iOS 16+) adds Apple Ethernet beside CDC-NCM; mode 3 offers USBMUX with CDC-NCM only.
         val chosen = configurations.firstOrNull { usbMuxInterface(it) != null && hasCdcNcm(it) && hasAppleEthernet(it) }
             ?: configurations.firstOrNull { usbMuxInterface(it) != null && hasCdcNcm(it) }
         Log.i(
@@ -53,6 +48,16 @@ object IphoneCarPlayConfiguration {
         )
         return chosen
     }
+
+    /** Every configuration the iPhone currently offers; KitKat reads them through [connection]. */
+    fun configurations(device: UsbDevice, connection: UsbDeviceConnection? = null): List<CarPlayUsbConfiguration> =
+        if (realSdkInt() >= Build.VERSION_CODES.LOLLIPOP) {
+            platformConfigurations(device)
+        } else if (connection != null) {
+            KitKatUsbDescriptors.read(connection)
+        } else {
+            listOf(CarPlayUsbConfiguration(1, (0 until device.interfaceCount).map(device::getInterface)))
+        }
 
     fun describe(configuration: CarPlayUsbConfiguration): String =
         configuration.interfaces.joinToString(",") { usbInterface ->

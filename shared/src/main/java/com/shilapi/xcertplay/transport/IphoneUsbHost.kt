@@ -60,7 +60,8 @@ class IphoneUsbMatcher private constructor(
  * Android USB Host bring-up boundary for a configured iPhone identity.
  *
  * LIVI's fixed commit uses Apple vendor request `0x52`, value `0`, index `4`, and then selects
- * configuration `6`. The vendor request can make the iPhone re-enumerate. Android does not offer
+ * configuration `6`; iOS 12/15 additionally get a mode 3 attempt ([IphoneUsbModeSwitch]).
+ * The vendor request can make the iPhone re-enumerate. Android does not offer
  * Linux sysfs configuration control or a synchronous re-enumeration primitive, so this class
  * closes the first connection and requires the caller to receive, re-authorize, and pass the new
  * [UsbDevice] to [selectCarPlayConfigurationAsync]. All opens run on the supplied executor.
@@ -167,7 +168,8 @@ class IphoneUsbHost(
         }
 
     /**
-     * Sends the LIVI-evidenced vendor request then closes the connection before re-enumeration.
+     * Asks the iPhone for its CarPlay USB mode, then closes the connection before re-enumeration.
+     * See [IphoneUsbModeSwitch] for mode 4 and the iOS 12/15 mode 3 experiment.
      * The callback is invoked from [executor].
      */
     fun requestCarPlayReenumerationAsync(
@@ -177,53 +179,26 @@ class IphoneUsbHost(
     ) {
         executor.execute {
             callback(runTransition(device) { connection ->
-                val response = ByteArray(VENDOR_RESPONSE_LENGTH)
-                var lastTransferred = -1
-                var success = false
-                var stalled = 0
-                val maxAttempts = 3
-                for (attempt in 1..maxAttempts) {
-                    lastTransferred = connection.controlTransfer(
-                        USB_VENDOR_DEVICE_IN,
-                        CARPLAY_CONFIGURATION_REQUEST,
-                        0,
-                        CARPLAY_CONFIGURATION_INDEX,
-                        response,
-                        response.size,
-                        CONTROL_TRANSFER_TIMEOUT_MILLIS,
-                    )
-                    if (lastTransferred == response.size) {
-                        success = true
-                        break
-                    }
-                    // Issue #107: -1 means the iPhone STALLed the request (rejected outright),
-                    // not a timeout. Count them to tell "iPhone refuses" from "no answer".
-                    if (lastTransferred < 0) stalled++
-                    if (attempt < maxAttempts) {
-                        try {
-                            Thread.sleep(200L * attempt)
-                        } catch (ignored: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            break
-                        }
-                    }
+                val result = IphoneUsbModeSwitch(
+                    transfer = { request, index, buffer, timeoutMillis ->
+                        connection.controlTransfer(
+                            USB_VENDOR_DEVICE_IN, request, 0, index, buffer, buffer.size, timeoutMillis,
+                        )
+                    },
+                    onDiagnostic = ::diagnosticLog,
+                    describeConfigurations = {
+                        IphoneCarPlayConfiguration.configurations(device, connection)
+                            .joinToString(" ") { "${it.id}[${IphoneCarPlayConfiguration.describe(it)}]" }
+                    },
+                    elapsedMillis = SystemClock::elapsedRealtime,
+                    sleep = Thread::sleep,
+                ).request()
+                when (result) {
+                    is IphoneUsbModeSwitch.Result.Accepted -> TransitionResult.ReenumerationRequested
+                    // The iPhone refused the switch: iOS 15 or earlier, or a locked iPhone. A cable
+                    // or "Trust" hint does not apply: pairing only starts after this switch.
+                    is IphoneUsbModeSwitch.Result.Refused -> throw IphoneUsbException.Protocol(result.message)
                 }
-                if (!success) {
-                    // The vendor request is standard and works on other devices/iOS versions;
-                    // a STALL almost always means the iPhone refused it: non-MFi cable, or
-                    // the "Trust This Computer" prompt was never accepted.
-                    val hint = if (stalled == maxAttempts) {
-                        " The iPhone rejected the CarPlay configuration request outright" +
-                            " (USB STALL). Use an original Apple cable and accept" +
-                            " \"Trust This Computer\" on the iPhone when prompted."
-                    } else {
-                        ""
-                    }
-                    throw IphoneUsbException.Protocol(
-                        "CarPlay configuration request transferred $lastTransferred of ${response.size} bytes (after $maxAttempts attempts).$hint",
-                    )
-                }
-                TransitionResult.ReenumerationRequested
             })
         }
     }
@@ -455,10 +430,6 @@ class IphoneUsbHost(
 
     companion object {
         private const val USB_VENDOR_DEVICE_IN = 0xc0
-        private const val CARPLAY_CONFIGURATION_REQUEST = 0x52
-        private const val CARPLAY_CONFIGURATION_INDEX = 0x0004
-        private const val VENDOR_RESPONSE_LENGTH = 1
-        private const val CONTROL_TRANSFER_TIMEOUT_MILLIS = 1_000
         /**
          * Issue #112: the iPhone disconnects for ~1s while re-enumerating into the CarPlay
          * configuration; wait up to 5s (polled every 250ms) for it to reappear in the live
